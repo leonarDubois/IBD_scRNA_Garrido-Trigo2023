@@ -7,24 +7,225 @@ output: html_document
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE)
+
+if(!require("Seurat")){
+    install.packages('Seurat')
+}
+if(!require("SeuratWrappers")){
+    if (!requireNamespace("remotes", quietly = TRUE)) {
+        install.packages("remotes")
+    }
+    remotes::install_github("satijalab/seurat-wrappers")    
+}
+
+library("Seurat")
+library("SeuratWrappers")
+library("readr")
+library("dplyr")
+library("stringr")
+library("magrittr")
+
+
 ```
 
-## R Markdown
+Custom analysis of scRNAseq data from 
+*Macrophage and neutrophil heterogeneity at single-cell spatial resolution in human inflammatory bowel disease*
+Garrido-Trigo et al., Nature Communications, 2023. https://doi.org/10.1038/s41467-023-40156-6
 
-This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+Get the scRNAseq data from the paper in: https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE214695 and unzip
 
-When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+reorganise with one liner
 
-```{r cars}
-summary(cars)
+`for file in *.gz; do mkdir -p -- "${file%%_[a-z]*}" &&  mv -- "$file" "${file%%_[a-z]*}/${file##*-[0-9]_}"; done`
+
+following https://satijalab.org/seurat/articles/de_vignette for DE in same cell across condition
+
+
+# Input - Read data
+
+```{r}
+#IBD_data <- Read10X(data.dir = list.dirs("../raw_data/GSE214695_RAW/", full.names = T, recursive = F))
+# OR
+IBD_data <- readRDS(file = "../raw_data/all_data.rds")
+
 ```
 
-## Including Plots
 
-You can also embed plots, for example:
+# Preprocessing - MT filtering and normalizing
 
-```{r pressure, echo=FALSE}
-plot(pressure)
+```{r}
+#IBD_proj <- CreateSeuratObject(counts = IBD_data, project = "IBD_rodrigo", min.cells = 3, min.features = 200)
+#saveRDS(IBD_proj, file = "../raw_data/IBD_proj_seurat.rds")
+IBD_proj <- readRDS(file = "../raw_data/IBD_proj_seurat.rds")
+
+IBD_proj[["percent.mt"]] <- PercentageFeatureSet(IBD_proj, pattern = "^MT-")
+VlnPlot(IBD_proj, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3)
+plot1 <- FeatureScatter(IBD_proj, feature1 = "nCount_RNA", feature2 = "percent.mt")
+plot2 <- FeatureScatter(IBD_proj, feature1 = "nCount_RNA", feature2 = "nFeature_RNA")
+plot1 + plot2
+IBD_proj <- subset(IBD_proj, subset = nFeature_RNA > 200 & nFeature_RNA < 2500 & percent.mt < 10)
+IBD_proj <- NormalizeData(IBD_proj, normalization.method = "LogNormalize", scale.factor = 10000)
+
 ```
 
-Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
+
+Alternate filtering based on annotated cells list. Since detailled methods of the paper are not accessible but
+cell annotation list has the same number of cells as the count after preprocessing described in the paper, let's use that one 
+
+```{r}
+
+
+IBD_proj <- readRDS(file = "../raw_data/IBD_proj_seurat.rds")
+IBD_proj@meta.data$seurat_cell_id <- rownames(IBD_proj@meta.data)
+
+
+cell_annotation <- readr::read_csv(file = "../raw_data/GSE214695_cell_annotation.csv", col_names = T, show_col_types = F)[ , -1]
+cell_annotation$sample <- factor(cell_annotation$sample, levels = c(paste0(rep(c("HC", "UC", "CD"), each = 6), seq(1:6))))
+
+
+cell_annotation <- cell_annotation |> arrange(sample)
+cell_annotation$sample_number <- rep(seq(1:18), table(cell_annotation$sample))
+cell_annotation$seurat_cell_id <- paste(cell_annotation$sample_number, cell_annotation$cell_id, sep = "_")
+cell_annotation <- cell_annotation %>% group_by(seurat_cell_id) %>% filter(n() ==1) %>% ungroup() %>%
+    mutate(group = str_remove(sample, "[0-9]+")) %>% mutate(condition = ifelse(group == "HC", "HC", "IBD")) 
+
+# keep the cell in the anotation file
+IBD_proj$annotated <- ifelse(rownames(IBD_proj@meta.data) %in% cell_annotation$seurat_cell_id, "yes", "no")
+IBD_proj <- subset(IBD_proj, subset = annotated == "yes") 
+
+
+# add annotation
+IBD_proj@meta.data <- data.frame(right_join(IBD_proj@meta.data, cell_annotation))
+rownames(IBD_proj@meta.data) <- IBD_proj@meta.data$seurat_cell_id
+Idents(IBD_proj, replace = T) <- "seurat_cell_id"
+
+
+IBD_proj <- NormalizeData(IBD_proj, normalization.method = "LogNormalize", scale.factor = 10000)
+saveRDS(IBD_proj, file = "../raw_data/IBD_proj_seurat_annotated.rds")
+
+```
+
+# Highly variable features and scaling
+
+```{r}
+
+IBD_proj <- FindVariableFeatures(IBD_proj, selection.method = "vst", nfeatures = 2000)
+
+# Identify the 10 most highly variable genes
+top10 <- head(VariableFeatures(IBD_proj), 10)
+
+# plot variable features with and without labels
+plot1 <- VariableFeaturePlot(IBD_proj)
+plot2 <- LabelPoints(plot = plot1, points = top10, repel = TRUE)
+plot1 + plot2
+
+
+all.genes <- rownames(IBD_proj)
+IBD_proj <- ScaleData(IBD_proj, features = all.genes)
+
+```
+
+
+# Dimension reducton
+
+```{r}
+
+IBD_proj <- RunPCA(IBD_proj, features = VariableFeatures(object = IBD_proj))
+
+print(IBD_proj[["pca"]], dims = 1:5, nfeatures = 5)
+VizDimLoadings(IBD_proj, dims = 1:2, reduction = "pca")
+
+DimPlot(IBD_proj, reduction = "pca") + NoLegend()
+DimHeatmap(IBD_proj, dims = 1, cells = 500, balanced = TRUE)
+ElbowPlot(IBD_proj) # take 15 ?
+
+```
+
+
+```{r}
+
+IBD_proj <- FindNeighbors(IBD_proj, dims = 1:15)
+IBD_proj <- FindClusters(IBD_proj, resolution = 0.5)
+
+IBD_proj <- RunUMAP(IBD_proj, dims = 1:15)
+
+DimPlot(IBD_proj, reduction = "umap")
+saveRDS(IBD_proj, file = "../raw_data/umap_IBD_data.rds")
+```
+
+
+# add cell type and group for DE analysis
+
+```{r}
+IBD_proj <- readRDS(file = "../raw_data/umap_IBD_data.rds")
+
+cell_annotation <- readr::read_csv(file = "../raw_data/GSE214695_cell_annotation.csv", col_names = T, show_col_types = F)[ , -1]
+cell_annotation <- cell_annotation |> mutate(group = str_remove(sample, "[0-9]+")) |> mutate(condition = ifelse(group == "HC", "HC", "IBD")) |>
+    group_by(cell_id) |> filter(n() == 1) |> ungroup()
+
+
+new_md <- IBD_proj@meta.data
+new_md$rnames <- rownames(new_md)
+new_md$cell_id <- rownames(IBD_proj@meta.data) |> str_remove(pattern = "[0-9]+_")
+new_md <- new_md |> group_by(cell_id) |> filter(n() == 1) |> ungroup()
+new_md <- as.data.frame(new_md |> left_join(cell_annotation))
+rownames(new_md) <- new_md$rnames 
+IBD_proj@meta.data <- new_md %>% na.omit()
+
+IBD_proj$cell_type_condition <- paste(IBD_proj$nanostring_reference, IBD_proj$condition, sep = "_")
+
+Idents(IBD_proj) <- "cell_type_condition"
+
+
+table(IBD_proj$cell_type_condition )
+
+FindMarkers(IBD_proj, ident.1 = "M0_HC", ident.2 = "M0_IBD" ) %>% filter(p_val_adj < 0.2)
+#FindMarkers(IBD_proj, ident.1 = "M0_Ribhi_HC", ident.2 = "M0_Ribhi_IBD" ) %>% filter(p_val_adj < 0.1)
+FindMarkers(IBD_proj, ident.1 = "M2_HC", ident.2 = "M2_IBD" ) %>% filter(p_val_adj < 0.2)
+FindMarkers(IBD_proj, ident.1 = "M0_IBD", ident.2 = "M1_IBD" ) %>% filter(p_val_adj < 0.2)
+
+
+```
+
+
+
+
+
+# DE analysis if cell are already annotated and filtered accordingly
+
+```{r}
+library(presto)
+IBD_proj <- readRDS(file = "../raw_data/IBD_proj_seurat_annotated.rds")
+
+IBD_proj$cell_type_condition <- paste(IBD_proj$nanostring_reference, IBD_proj$condition, sep = "_")
+Idents(IBD_proj) <- "cell_type_condition"
+#table(IBD_proj$cell_type_condition )
+
+# macrophages
+all_macrophages_DE_test <- lapply(combn(c("M0_HC", "M0_IBD", "M1_IBD", "M2_HC", "M2_IBD"), 2, simplify = F), 
+                                  function(x){
+                                      res <- FindMarkers(IBD_proj, ident.1 = x[1], ident.2 = x[2]) %>% filter(p_val_adj < 0.25)
+                                      res$group1 <- x[1]
+                                      res$group2 <- x[2]
+                                      res$gene <- rownames(res)
+                                      return(res)
+}) %>% do.call(., what = rbind)
+write_tsv(x = all_macrophages_DE_test, file = "../macrophages_DE_test.tsv", col_names = T)
+
+# neutrophils
+all_neutro_DE_test <- lapply(combn(c("N1_IBD", "N2_IBD", "N3_IBD"), 2, simplify = F), 
+                                  function(x){
+                                      res <- FindMarkers(IBD_proj, ident.1 = x[1], ident.2 = x[2]) %>% filter(p_val_adj < 0.25)
+                                      res$group1 <- x[1]
+                                      res$group2 <- x[2]
+                                      res$gene <- rownames(res)
+                                      return(res)
+}) %>% do.call(., what = rbind)
+write_tsv(x = all_neutro_DE_test, file = "../neutrophils_DE_test.tsv", col_names = T)
+
+
+
+```
+
+
+
